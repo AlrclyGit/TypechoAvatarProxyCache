@@ -331,6 +331,19 @@ class Plugin implements PluginInterface
         );
         $form->addInput($dicebearStyle);
 
+        $dicebearAnimation = new \Typecho\Widget\Helper\Form\Element\Radio(
+            'dicebearAnimation',
+            ['1' => _t('开启'), '0' => _t('关闭')],
+            '0',
+            _t('兜底头像动画'),
+            _t('开启后会给兜底地址追加 animation=true，有动画的样式（如 waves、gaze-3d、critters）会动起来；'
+                . '是否有动画取决于样式本身，不支持的样式即使开启也不会有变化。'
+                . '只有 SVG 格式才有动画，插件请求的正是 SVG；DiceBear 从 11.x 起才支持该参数，'
+                . '地址里固定 10.x 或更低版本时参数会被忽略。'
+                . '动画 SVG 体积明显更大（部分样式可达静态版的数倍），所以默认关闭。')
+        );
+        $form->addInput($dicebearAnimation);
+
         $timeout = new \Typecho\Widget\Helper\Form\Element\Number(
             'timeout',
             null,
@@ -533,16 +546,16 @@ class Plugin implements PluginInterface
     public static function defaultSettings(): array
     {
         return [
-            'servers'          => self::DEFAULT_SERVERS,
-            'dicebearStyle'    => self::DEFAULT_DICEBEAR_STYLE,
-            'dicebearUrl'      => self::DEFAULT_DICEBEAR_URL,
+            'servers'           => self::DEFAULT_SERVERS,
+            'dicebearStyle'     => self::DEFAULT_DICEBEAR_STYLE,
+            'dicebearUrl'       => self::DEFAULT_DICEBEAR_URL,
             'dicebearAnimation' => '0',
-            'ttl'              => '604800',
-            'timeout'       => '3',
-            'cacheEnabled'  => '1',
-            'autoCleanup'   => '1',
-            'cleanupRatio'  => '5',
-            'cachePath'     => '',
+            'ttl'               => '604800',
+            'timeout'           => '3',
+            'cacheEnabled'      => '1',
+            'autoCleanup'       => '1',
+            'cleanupRatio'      => '5',
+            'cachePath'         => '',
         ];
     }
 
@@ -608,6 +621,9 @@ class Plugin implements PluginInterface
         $style = trim((string) ($settings['dicebearStyle'] ?? ''));
         $settings['dicebearStyle'] = preg_match('/^[A-Za-z0-9_-]+$/', $style)
             ? $style : self::DEFAULT_DICEBEAR_STYLE;
+
+        // DiceBear 兜底动画：默认关闭；是否真的拼进地址还要看版本（11.x 起才支持）
+        $settings['dicebearAnimation'] = '1' === (string) $settings['dicebearAnimation'] ? '1' : '0';
 
         // DiceBear 兜底地址：一个字段同时表达「自动跟随」与「固定版本」——
         // 不带版本（https://api.dicebear.com）= 自动跟随官方最新，
@@ -837,9 +853,9 @@ class Plugin implements PluginInterface
     /**
      * 计算缓存文件路径
      *
-     * 回源只带 d=404，返回内容由 邮箱 hash + 头像源 + 兜底源（地址/版本/样式）唯一决定，
+     * 回源只带 d=404，返回内容由 邮箱 hash + 头像源 + 兜底源（地址/版本/样式/动画）唯一决定，
      * 因此 key 只由这几项组成：同一个人不管浏览器请求多大尺寸，都命中同一份缓存；
-     * 兜底地址、版本或样式变更后，原来按旧参数缓存的兜底头像不会再被误用。
+     * 兜底地址、版本、样式或动画开关变更后，原来按旧参数缓存的兜底头像不会再被误用。
      *
      * 注意版本取的是「当前生效版本」而不是设置里选的值：
      * 自动跟随官方版本时，官方升级版本线会让 key 一起轮转，旧兜底头像自动失效。
@@ -851,7 +867,8 @@ class Plugin implements PluginInterface
     {
         $settings = self::settings();
         $key = md5($params['hash'] . '|' . $settings['servers'] . '|' . $settings['dicebearUrl']
-            . '|' . self::dicebearVersion() . '|' . $settings['dicebearStyle']);
+            . '|' . self::dicebearVersion() . '|' . $settings['dicebearStyle']
+            . '|' . $settings['dicebearAnimation']);
 
         $dir = self::cacheDir() . '/' . substr($key, 0, 2) . '/' . substr($key, 2, 2);
 
@@ -1153,8 +1170,48 @@ class Plugin implements PluginInterface
             $version = null !== $parsed['version'] ? $parsed['version'] : self::DICEBEAR_LATEST_VERSION;
         }
 
-        return $host . '/' . $version . '/' . rawurlencode($settings['dicebearStyle'])
+        $url = $host . '/' . $version . '/' . rawurlencode($settings['dicebearStyle'])
             . '/svg?seed=' . rawurlencode($params['hash']);
+
+        if (self::dicebearAnimationParam($settings, $version)) {
+            $url .= '&animation=true';
+        }
+
+        return $url;
+    }
+
+    /**
+     * 这条版本线该不该拼 animation=true
+     *
+     * DiceBear 从 11.x 起才支持动画参数，10.x 及更低版本会接受但忽略，
+     * 所以低版本干脆不拼，避免看起来像开关失效。另外只有 SVG 会动，
+     * 插件请求的正是 SVG，格式这一层天然满足。
+     *
+     * @param array $settings
+     * @param string $version
+     * @return bool
+     */
+    private static function dicebearAnimationParam(array $settings, string $version): bool
+    {
+        return '1' === (string) ($settings['dicebearAnimation'] ?? '0')
+            && self::versionMajor($version) >= 11;
+    }
+
+    /**
+     * 兜底头像动画的当前状态（后台面板展示用）
+     *
+     * @return array{enabled: bool, version: string, supported: bool}
+     */
+    public static function dicebearAnimationStatus(): array
+    {
+        $settings = self::settings();
+        $version = self::dicebearVersion();
+
+        return [
+            'enabled'   => '1' === (string) $settings['dicebearAnimation'],
+            'version'   => $version,
+            'supported' => self::versionMajor($version) >= 11,
+        ];
     }
 
     /**

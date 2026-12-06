@@ -100,6 +100,7 @@ $settingsUrl = Plugin::adminUrl('options-plugin.php?config=' . urlencode(Plugin:
 $dicebearPinnedVersion = $pluginClass::dicebearPinnedVersion();
 $dicebearVersion = $pluginClass::dicebearVersion();
 $dicebearVersionState = $pluginClass::dicebearVersionState();
+$dicebearAnimationStatus = $pluginClass::dicebearAnimationStatus();
 $dicebearSampleUrl = $pluginClass::dicebearSampleUrl();
 
 /** 字节数转可读大小 */
@@ -243,6 +244,22 @@ include __TYPECHO_ROOT_DIR__ . '/admin/menu.php';
                         </td>
                     </tr>
                     <tr>
+                        <th><?php _e('兜底头像动画'); ?></th>
+                        <td>
+                            <?php echo $dicebearAnimationStatus['enabled'] ? _t('开启') : _t('关闭'); ?>
+                            <?php if ($dicebearAnimationStatus['enabled'] && !$dicebearAnimationStatus['supported']): ?>
+                                <small>（<?php _e('当前版本'); ?>
+                                    <?php echo htmlspecialchars($dicebearAnimationStatus['version']); ?>
+                                    <?php _e('不支持动画，需要 11.x 及以上，实际请求不会带 animation 参数'); ?>）
+                                </small>
+                            <?php elseif ($dicebearAnimationStatus['enabled']): ?>
+                                <small>（<?php _e('请求已带 animation=true；是否有动画取决于样式本身，如 waves、gaze-3d、critters'); ?>）</small>
+                            <?php else: ?>
+                                <small>（<?php _e('请求不带 animation 参数，兜底头像保持静态'); ?>）</small>
+                            <?php endif; ?>
+                        </td>
+                    </tr>
+                    <tr>
                         <th><?php _e('兜底请求地址'); ?></th>
                         <td>
                             <code style="word-break:break-all;"><a
@@ -250,7 +267,8 @@ include __TYPECHO_ROOT_DIR__ . '/admin/menu.php';
                                     target="_blank" rel="noopener noreferrer"><?php
                                     echo htmlspecialchars($dicebearSampleUrl); ?></a></code>
                             <p class="description">
-                                <?php _e('实际请求由「地址 + 版本 + 样式」拼成，版本号是 DiceBear 官方要求的路径组成部分。'); ?>
+                                <?php _e('实际请求由「地址 + 版本 + 样式」拼成，版本号是 DiceBear 官方要求的路径组成部分；'
+                                    . '开启动画时会追加 animation=true。'); ?>
                             </p>
                         </td>
                     </tr>
