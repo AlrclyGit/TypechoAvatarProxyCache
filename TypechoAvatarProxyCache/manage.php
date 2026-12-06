@@ -66,6 +66,17 @@ if ($request->isPost()) {
     } elseif ('clearFallback' === $do) {
         $pluginClass::clearFallback();
         \Widget\Notice::alloc()->set(_t('降级提示已清除'), 'success');
+    } elseif ('checkVersion' === $do) {
+        $state = $pluginClass::checkDicebearVersion(true);
+
+        if ('' !== $state['version']) {
+            \Widget\Notice::alloc()->set(_t('已探测到兜底头像的最新版本：%s', $state['version']), 'success');
+        } else {
+            \Widget\Notice::alloc()->set(
+                _t('无法探测最新版本（兜底头像地址不可达或未返回版本清单），已保留当前版本'),
+                'error'
+            );
+        }
     }
 
     // PRG：提交后重定向，避免刷新页面时重复执行清理
@@ -76,12 +87,20 @@ if ($request->isPost()) {
 /** 进入面板时无条件清理一次，保证这里看到的统计是准的 */
 $pluginClass::maybeCleanup(true);
 
+/** 自动跟随官方版本时，按探测间隔在这里补一次探测（前台请求永远不会触发网络探测） */
+$pluginClass::maybeCheckDicebearVersion();
+
 $settings = $pluginClass::settings();
 $fallback = $pluginClass::fallbackInfo();
 $stats = $pluginClass::stats();
 $cacheDir = $pluginClass::cacheDir();
 $diagnostics = $pluginClass::diagnostics();
 $settingsUrl = Plugin::adminUrl('options-plugin.php?config=' . urlencode(Plugin::NAME));
+
+$dicebearPinnedVersion = $pluginClass::dicebearPinnedVersion();
+$dicebearVersion = $pluginClass::dicebearVersion();
+$dicebearVersionState = $pluginClass::dicebearVersionState();
+$dicebearSampleUrl = $pluginClass::dicebearSampleUrl();
 
 /** 字节数转可读大小 */
 $humanSize = static function (int $bytes): string {
@@ -185,6 +204,57 @@ include __TYPECHO_ROOT_DIR__ . '/admin/menu.php';
                         <td><?php echo htmlspecialchars($settings['servers']); ?></td>
                     </tr>
                     <tr>
+                        <th><?php _e('兜底头像地址'); ?></th>
+                        <td>
+                            <code><?php echo htmlspecialchars($settings['dicebearUrl']); ?></code>
+                            <small>（<?php echo null !== $dicebearPinnedVersion
+                                ? _t('地址里写死了版本，固定使用该版本')
+                                : _t('地址里没有版本，自动跟随官方最新'); ?>）</small>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><?php _e('兜底头像版本'); ?></th>
+                        <td>
+                            <code><?php echo htmlspecialchars($dicebearVersion); ?></code>
+                            <?php if (null !== $dicebearPinnedVersion): ?>
+                                <small>（<?php _e('固定版本，不参与自动探测；删掉地址末尾的 /版本 即恢复自动跟随'); ?>）</small>
+                            <?php elseif ($dicebearVersionState['checked'] > 0
+                                && '' === $dicebearVersionState['version']): ?>
+                                <small>（<?php _e('自动跟随官方最新：上次探测未成功，暂时使用插件内置版本'); ?>）</small>
+                            <?php elseif ($dicebearVersionState['checked'] > 0): ?>
+                                <small>（<?php _e('自动跟随官方最新，探测于'); ?>
+                                    <?php echo htmlspecialchars(gmdate(
+                                        'Y-m-d H:i:s',
+                                        $dicebearVersionState['checked'] + (int) $options->timezone
+                                    )); ?>）</small>
+                            <?php else: ?>
+                                <small>（<?php _e('自动跟随官方最新：尚未探测，进入本页时会自动探测一次'); ?>）</small>
+                            <?php endif; ?>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><?php _e('兜底头像样式'); ?></th>
+                        <td>
+                            <code><?php echo htmlspecialchars($settings['dicebearStyle']); ?></code>
+                            <small>（<?php _e('可用样式见'); ?>
+                                <a href="https://www.dicebear.com/styles/" target="_blank"
+                                   rel="noopener noreferrer">dicebear.com/styles</a>）
+                            </small>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><?php _e('兜底请求地址'); ?></th>
+                        <td>
+                            <code style="word-break:break-all;"><a
+                                    href="<?php echo htmlspecialchars($dicebearSampleUrl); ?>"
+                                    target="_blank" rel="noopener noreferrer"><?php
+                                    echo htmlspecialchars($dicebearSampleUrl); ?></a></code>
+                            <p class="description">
+                                <?php _e('实际请求由「地址 + 版本 + 样式」拼成，版本号是 DiceBear 官方要求的路径组成部分。'); ?>
+                            </p>
+                        </td>
+                    </tr>
+                    <tr>
                         <th><?php _e('缓存开关'); ?></th>
                         <td><?php echo '1' === $settings['cacheEnabled']
                                 ? _t('开启')
@@ -223,6 +293,19 @@ include __TYPECHO_ROOT_DIR__ . '/admin/menu.php';
                             <p class="description">
                                 <?php _e('「清理过期缓存」只删除已超过有效期的文件；「清空全部缓存」会删除所有头像，'
                                     . '之后访问时重新下载。'); ?>
+                            </p>
+                        </li>
+                        <li>
+                            <label class="typecho-label"><?php _e('兜底头像版本'); ?></label>
+                            <button type="submit" name="do" value="checkVersion" class="btn">
+                                <?php _e('检测官方最新版本'); ?>
+                            </button>
+                            <p class="description">
+                                <?php _e('会向「兜底头像地址」探测当前支持的最新版本线（官方 /11.x/ 会返回版本下的样式清单，'
+                                    . '据此判断版本是否存在），结果写入缓存目录的 <code>.dicebear-version.json</code>。'
+                                    . '地址里没有写版本时，探测结果就是实际使用的版本；'
+                                    . '地址里写死了版本时，这里只是告诉你官方最新到哪一版，实际仍用你写的版本。'
+                                    . '自部署实例不支持版本清单接口时可能探测不到，此时按地址或插件内置版本使用。'); ?>
                             </p>
                         </li>
                     </ul>

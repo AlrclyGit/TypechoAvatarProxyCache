@@ -38,7 +38,7 @@ if (!defined('__TYPECHO_ROOT_DIR__')) {
  *
  * @package TypechoAvatarProxyCache
  * @author 萧俊介
- * @version 2.3.2
+ * @version 2.4.0
  * @link https://www.alrcly.com/post/avatar-cache
  * @since 1.3.0
  */
@@ -97,9 +97,69 @@ class Plugin implements PluginInterface
     public const DEFAULT_DICEBEAR_STYLE = 'waves';
 
     /**
-     * DiceBear 兜底头像的默认地址（官方 API）
+     * DiceBear 兜底头像的默认地址（官方 API 主机，**不含版本号**）
+     *
+     * DiceBear 的接口路径是 /{版本}/{样式}/{格式}，版本号是路径的一部分，
+     * 且官方要求必须带上。默认值不带版本，含义是「自动跟随官方最新」；
+     * 设置里在末尾加 /N.x 即变成「固定使用该版本」。
      */
     public const DEFAULT_DICEBEAR_URL = 'https://api.dicebear.com';
+
+    /**
+     * 插件内置的最新 DiceBear 大版本
+     *
+     * 官方发布新大版本时改这一处（并往 DICEBEAR_KNOWN_VERSIONS 里补一行）。
+     * 自动跟随时，即使插件没更新也能靠探测追上官方新版本，
+     * 这个常量只是探测起点与探测结果缺失时的兜底值。
+     */
+    public const DICEBEAR_LATEST_VERSION = '11.x';
+
+    /**
+     * 已知可用的 DiceBear 版本前缀（由新到旧）
+     *
+     * 官方文档：Every prefix from 5.x to 11.x still answers。
+     * 版本线被官方下线（返回 404）时，回源会按这个列表依次降级。
+     */
+    public const DICEBEAR_KNOWN_VERSIONS = ['11.x', '10.x', '9.x', '8.x', '7.x', '6.x', '5.x'];
+
+    /**
+     * 自动跟随官方版本时的探测间隔（秒），默认 7 天
+     */
+    private const DICEBEAR_VERSION_TTL = 604800;
+
+    /**
+     * 探测失败后多久再试（秒）
+     */
+    private const DICEBEAR_VERSION_RETRY = 86400;
+
+    /**
+     * 向上探测时最多跨几个大版本
+     *
+     * 官方从 11.x 直接跳到 13.x 也能追上，同时把探测请求数限制在常数级。
+     */
+    private const DICEBEAR_VERSION_LOOKAHEAD = 3;
+
+    /**
+     * 兜底头像最多尝试几个版本线（当前版本 + 降级）
+     */
+    private const DICEBEAR_VERSION_ATTEMPTS = 3;
+
+    /**
+     * 历史版本用过、现在已经删除的设置项
+     *
+     * Typecho 的插件设置页会把 options 里保存的**所有**键无条件回填到表单：
+     * Widget\Plugins\Config::config() 中 `$form->getInput($key)->value($val)`，
+     * 只要数据库里残留一个表单上已不存在的键，打开设置页就是
+     * "Call to a member function value() on null" 致命错误，且升级不会自动清理。
+     * 所以渲染表单前必须先把这些键从内存配置里摘掉。
+     */
+    private const LEGACY_SETTINGS = [
+        'server',            // 单头像源（已改为 servers）
+        'enable',            // 旧版启用开关（已改为启用/禁用插件）
+        'stale',             // 旧版过期降级开关（已固定为继续用过期缓存）
+        'dicebearVersion',   // 已合并进 dicebearUrl 的版本路径
+        'dicebearAutoVersion', // 已合并进 dicebearUrl（带不带版本即自动/固定）
+    ];
 
     /**
      * 缓存目录名（位于插件目录内）
@@ -145,6 +205,11 @@ class Plugin implements PluginInterface
      * 缓存目录诊断结果（每次请求只算一次）
      */
     private static ?array $diagnostics = null;
+
+    /**
+     * DiceBear 版本探测结果缓存（每次请求只读一次文件）
+     */
+    private static ?array $dicebearState = null;
 
     /**
      * 启用插件
@@ -229,15 +294,27 @@ class Plugin implements PluginInterface
         );
         $form->addInput($servers);
 
+        // 说明里展示「自动跟随」当前会用到的版本（探测结果优先，没有就用插件内置）
+        $versionState = self::dicebearVersionState();
+        $autoVersionHint = '' !== $versionState['version']
+            ? $versionState['version'] : self::DICEBEAR_LATEST_VERSION;
+
         $dicebearUrl = new \Typecho\Widget\Helper\Form\Element\Text(
             'dicebearUrl',
             null,
             self::DEFAULT_DICEBEAR_URL,
             _t('兜底头像地址'),
-            _t('所有头像源都失败时，从这里获取兜底头像。默认使用官方 API（https://api.dicebear.com）；'
-                . '如果自部署了 DiceBear，改成它的地址，例如 https://dicebear.example.com；'
-                . '服务端 API 版本与官方不一致时可带版本路径，例如 https://dicebear.example.com/9.x。'
-                . '注意修改后已缓存的兜底头像会按新地址重新获取。')
+            _t('所有头像源都失败时用它生成兜底头像。只能填主机名，版本可选，两种写法对应两种行为：'
+                . '① %s —— 不带版本，自动跟随 DiceBear 官方最新大版本（当前为 %s）；'
+                . '② %s —— 带版本，固定使用该版本，官方升版也不会跟随。'
+                . 'DiceBear 的接口路径是 /{版本}/{样式}/{格式}，版本号是路径的一部分、必须有，'
+                . '写成第 ① 种时由插件自动补上。'
+                . '自部署 DiceBear 时填自部署地址，例如 https://dicebear.example.com。'
+                . '想从「固定」改回「自动跟随」，删掉地址末尾的 /版本 即可；'
+                . '改动地址或版本后，已缓存的兜底头像会按新地址重新获取。',
+                self::DEFAULT_DICEBEAR_URL,
+                $autoVersionHint,
+                self::DEFAULT_DICEBEAR_URL . '/' . self::DICEBEAR_LATEST_VERSION)
         );
         $form->addInput($dicebearUrl);
 
@@ -375,10 +452,13 @@ class Plugin implements PluginInterface
         }
 
         if (isset($settings['dicebearUrl']) && '' !== trim((string) $settings['dicebearUrl'])) {
-            // 允许纯主机名，或主机名 + 版本路径（如 /9.x），其余路径一律不允许
-            if (!preg_match('#^https?://[^/\s]+(/\d+\.x)?/?$#i', trim((string) $settings['dicebearUrl']))) {
-                return _t('兜底头像地址格式不正确，应形如 https://dicebear.example.com'
-                    . '或带版本路径 https://dicebear.example.com/9.x');
+            $dicebearUrl = rtrim(trim((string) $settings['dicebearUrl']), '/');
+
+            // 只接受「主机」或「主机 + /N.x」：
+            // 不带版本 = 自动跟随官方最新，带版本 = 固定使用该版本。
+            if (!preg_match('#^https?://[^/\s]+(/\d+\.x)?$#i', $dicebearUrl)) {
+                return _t('兜底头像地址格式不正确：填 https://api.dicebear.com（自动跟随官方最新）'
+                    . '或 https://api.dicebear.com/11.x（固定使用该版本）');
             }
         }
 
@@ -402,11 +482,12 @@ class Plugin implements PluginInterface
 
         \Widget\Plugins\Edit::configPlugin(self::NAME, $normalized);
 
-        // 设置变了（尤其是缓存目录），本进程内的缓存全部作废，
+        // 设置变了（尤其是缓存目录 / 兜底地址），本进程内的缓存全部作废，
         // 并按新目录重新尝试建一次，这样用户改完路径立刻就能看到结果
         self::$settings = $normalized;
         self::$diagnostics = null;
         self::$cleaned = false;
+        self::$dicebearState = null;
 
         self::ensureCacheDir();
         self::writeCacheGuard();
@@ -481,6 +562,15 @@ class Plugin implements PluginInterface
      */
     public static function normalizeSettings(array $settings): array
     {
+        // 先把用户/旧版本真正存下来的值取出来，再合并默认值：
+        // 否则默认值会先把空项填满，后面就没法判断「这一项是旧配置里带的，还是默认值」。
+        $rawUrl = trim(str_replace("\0", '', (string) ($settings['dicebearUrl'] ?? '')));
+
+        // 旧版本的「版本下拉框 + 自动跟随开关」，新版合并进地址字段，
+        // 这里取出来做一次性迁移，迁移完就不再写回这两个键。
+        $legacyVersion = trim((string) ($settings['dicebearVersion'] ?? ''));
+        $legacyAuto = '0' === (string) ($settings['dicebearAutoVersion'] ?? '1') ? false : true;
+
         $settings += self::defaultSettings();
 
         $ttl = (int) $settings['ttl'];
@@ -515,15 +605,22 @@ class Plugin implements PluginInterface
         $settings['dicebearStyle'] = preg_match('/^[A-Za-z0-9_-]+$/', $style)
             ? $style : self::DEFAULT_DICEBEAR_STYLE;
 
-        // DiceBear 兜底地址：填空视为用官方源；只接受主机名或主机名 + 版本路径，其余丢弃
-        $dicebearUrl = rtrim(trim(str_replace("\0", '', (string) ($settings['dicebearUrl'] ?? ''))), '/');
+        // DiceBear 兜底地址：一个字段同时表达「自动跟随」与「固定版本」——
+        // 不带版本（https://api.dicebear.com）= 自动跟随官方最新，
+        // 带版本（https://api.dicebear.com/10.x）= 固定使用该版本。
+        $parsed = self::parseDicebearUrl($rawUrl);
 
-        if ('' === $dicebearUrl) {
-            $dicebearUrl = self::DEFAULT_DICEBEAR_URL;
+        // 旧配置迁移：原来「关自动 + 选了版本」的，把版本拼回地址，保持固定版本的行为；
+        // 原来「开自动」的直接用主机名，保持自动跟随。
+        if (null === $parsed['version'] && !$legacyAuto && preg_match('/^\d+\.x$/i', $legacyVersion)) {
+            $parsed['version'] = strtolower($legacyVersion);
         }
 
-        $settings['dicebearUrl'] = preg_match('#^https?://[^/\s]+(/\d+\.x)?$#i', $dicebearUrl)
-            ? $dicebearUrl : self::DEFAULT_DICEBEAR_URL;
+        $settings['dicebearUrl'] = $parsed['host']
+            . (null === $parsed['version'] ? '' : '/' . $parsed['version']);
+
+        // 旧版本设置项不再使用，直接丢弃
+        unset($settings['dicebearVersion'], $settings['dicebearAutoVersion']);
 
         $ratio = (int) $settings['cleanupRatio'];
         $settings['cleanupRatio'] = (string) ($ratio >= 0 && $ratio <= 100 ? $ratio : 5);
@@ -736,9 +833,12 @@ class Plugin implements PluginInterface
     /**
      * 计算缓存文件路径
      *
-     * 回源只带 d=404，返回内容由 邮箱 hash + 头像源 + 兜底源 唯一决定，
-     * 因此 key 由这三项组成：同一个人不管浏览器请求多大尺寸，都命中同一份缓存；
-     * 兜底地址变更后，原来按旧地址缓存的兜底头像不会再被误用。
+     * 回源只带 d=404，返回内容由 邮箱 hash + 头像源 + 兜底源（地址/版本/样式）唯一决定，
+     * 因此 key 只由这几项组成：同一个人不管浏览器请求多大尺寸，都命中同一份缓存；
+     * 兜底地址、版本或样式变更后，原来按旧参数缓存的兜底头像不会再被误用。
+     *
+     * 注意版本取的是「当前生效版本」而不是设置里选的值：
+     * 自动跟随官方版本时，官方升级版本线会让 key 一起轮转，旧兜底头像自动失效。
      *
      * @param array $params
      * @return array{data: string, meta: string, fail: string}
@@ -746,7 +846,8 @@ class Plugin implements PluginInterface
     public static function cachePaths(array $params): array
     {
         $settings = self::settings();
-        $key = md5($params['hash'] . '|' . $settings['servers'] . '|' . $settings['dicebearUrl']);
+        $key = md5($params['hash'] . '|' . $settings['servers'] . '|' . $settings['dicebearUrl']
+            . '|' . self::dicebearVersion() . '|' . $settings['dicebearStyle']);
 
         $dir = self::cacheDir() . '/' . substr($key, 0, 2) . '/' . substr($key, 2, 2);
 
@@ -914,67 +1015,155 @@ class Plugin implements PluginInterface
                 $timeout
             );
 
-            if (null !== $result) {
+            if (null !== $result['mime']) {
                 return $result;
             }
         }
 
-        // 所有头像源都没有（404）或全部不可达：用 DiceBear 按邮箱 hash 生成一张兜底头像
-        return self::fetchUrl(self::dicebearUrl($params, $settings), $timeout);
+        // 所有头像源都没有（404）或全部不可达：用 DiceBear 按邮箱 hash 生成一张兜底头像。
+        // 版本线被官方下线（404 / 410）时自动降级到已知可用版本，避免整站头像一起崩。
+        $attempts = 0;
+
+        foreach (self::dicebearVersions(self::dicebearVersion()) as $version) {
+            if (++$attempts > self::DICEBEAR_VERSION_ATTEMPTS) {
+                break;
+            }
+
+            $result = self::fetchUrl(self::dicebearUrl($params, $settings, $version), $timeout);
+
+            if (null !== $result['mime']) {
+                return $result;
+            }
+
+            // 只有「这个版本线不存在」才值得换下一条；
+            // 超时 / 429 / 返回非图片是别的问题，换版本只会白等
+            if (!in_array($result['status'], [404, 410], true)) {
+                break;
+            }
+        }
+
+        return null;
     }
 
     /**
      * 下载单个地址并校验内容确实是图片
      *
+     * 返回值一定带 status：调用方需要用它区分「版本线不存在（404）」与「网络故障」。
+     *
      * @param string $url
      * @param int $timeout
-     * @return array|null 成功返回 ['body' => string, 'mime' => string]
+     * @return array{body: string|null, mime: string|null, status: int}
      */
-    private static function fetchUrl(string $url, int $timeout): ?array
+    private static function fetchUrl(string $url, int $timeout): array
     {
-        $body = function_exists('curl_init')
-            ? self::fetchByCurl($url, $timeout)
-            : self::fetchByStream($url, $timeout);
+        $response = self::download($url, $timeout, ['Accept: image/*']);
+        $mime = null === $response['body'] ? null : self::detectMime($response['body']);
 
-        if (null === $body) {
-            return null;
+        return [
+            // 拿回来的不是图片，通常是被运营商 / 防火墙插了页面：body 一并丢弃
+            'body'   => null === $mime ? null : $response['body'],
+            'mime'   => $mime,
+            'status' => $response['status'],
+        ];
+    }
+
+    /**
+     * 兜底头像要尝试的版本线
+     *
+     * 当前生效版本优先，其余按内置已知列表由新到旧，最多试 DICEBEAR_VERSION_ATTEMPTS 条。
+     *
+     * @param string $version
+     * @return array
+     */
+    private static function dicebearVersions(string $version): array
+    {
+        $list = [$version];
+
+        foreach (self::DICEBEAR_KNOWN_VERSIONS as $known) {
+            if (!in_array($known, $list, true)) {
+                $list[] = $known;
+            }
         }
 
-        $mime = self::detectMime($body);
+        return $list;
+    }
 
-        if (null === $mime) {
-            // 拿回来的不是图片，通常是被运营商 / 防火墙插了页面，按失败处理
-            return null;
+    /**
+     * 解析兜底头像地址
+     *
+     * 一个字段承载两种语义：
+     * - https://api.dicebear.com      → host = 该地址，version = null（自动跟随官方最新）
+     * - https://api.dicebear.com/10.x → host = https://api.dicebear.com，version = 10.x（固定）
+     *
+     * 只接受「主机」或「主机 + /N.x」，其余一律回落到默认主机（与旧版的容错行为一致）。
+     *
+     * @param string $url
+     * @return array{host: string, version: string|null}
+     */
+    private static function parseDicebearUrl(string $url): array
+    {
+        $url = rtrim(trim(str_replace("\0", '', $url)), '/');
+
+        if (preg_match('#^(https?://[^/\s]+)(?:/(\d+)\.x)?$#i', $url, $match)) {
+            return [
+                'host'    => $match[1],
+                'version' => isset($match[2]) && '' !== $match[2]
+                    ? strtolower($match[2] . '.x')
+                    : null,
+            ];
         }
 
-        return ['body' => $body, 'mime' => $mime];
+        return ['host' => self::DEFAULT_DICEBEAR_URL, 'version' => null];
+    }
+
+    /**
+     * 地址里写死的版本（没有写就是 null）
+     *
+     * @return string|null
+     */
+    public static function dicebearPinnedVersion(): ?string
+    {
+        return self::parseDicebearUrl((string) self::settings()['dicebearUrl'])['version'];
     }
 
     /**
      * DiceBear 兜底头像地址
      *
      * 用邮箱 hash 作为 seed，同一个邮箱永远得到同一张兜底头像。
-     * 兜底地址可在设置里改为自部署实例；填写的地址若未带版本路径，
-     * 默认按官方当前的 10.x 版本拼接。
+     * 官方接口要求地址里必须带版本号，这里按「地址 + 版本 + 样式」拼出
+     * https://api.dicebear.com/11.x/waves/svg?seed=<hash>。
      *
      * @param array $params
      * @param array $settings
+     * @param string|null $version 指定版本线（降级重试时用）；为空时用当前生效版本
      * @return string
      */
-    public static function dicebearUrl(array $params, array $settings): string
+    public static function dicebearUrl(array $params, array $settings, ?string $version = null): string
     {
-        $base = trim((string) ($settings['dicebearUrl'] ?? ''));
+        $parsed = self::parseDicebearUrl((string) ($settings['dicebearUrl'] ?? ''));
+        $host = $parsed['host'];
 
-        if ('' === $base) {
-            $base = self::DEFAULT_DICEBEAR_URL;
+        $version = null === $version ? self::dicebearVersion() : $version;
+
+        if (!preg_match('/^\d+\.x$/', $version)) {
+            $version = null !== $parsed['version'] ? $parsed['version'] : self::DICEBEAR_LATEST_VERSION;
         }
 
-        if (!preg_match('#/\d+\.x$#i', $base)) {
-            $base .= '/10.x';
-        }
-
-        return $base . '/' . rawurlencode($settings['dicebearStyle'])
+        return $host . '/' . $version . '/' . rawurlencode($settings['dicebearStyle'])
             . '/svg?seed=' . rawurlencode($params['hash']);
+    }
+
+    /**
+     * 后台面板展示用的示例地址
+     *
+     * 用固定邮箱的 hash 拼一条真实可点的地址，方便用户一眼确认
+     * 「地址 + 版本 + 样式」最终拼成了什么。
+     *
+     * @return string
+     */
+    public static function dicebearSampleUrl(): string
+    {
+        return self::dicebearUrl(['hash' => md5('avatar-proxy-cache@example.com')], self::settings());
     }
 
     /**
@@ -999,18 +1188,38 @@ class Plugin implements PluginInterface
     }
 
     /**
-     * curl 回源
+     * 下载一个地址
+     *
+     * 统一返回 ['body' => string|null, 'status' => int]：
+     * status 为 0 表示连 HTTP 状态都没拿到（DNS / 连接 / TLS 失败），
+     * 调用方据此区分「目标不存在」和「网络不可达」。
      *
      * @param string $url
      * @param int $timeout
-     * @return string|null
+     * @param array $headers 额外请求头
+     * @return array{body: string|null, status: int}
      */
-    private static function fetchByCurl(string $url, int $timeout): ?string
+    private static function download(string $url, int $timeout, array $headers = []): array
+    {
+        return function_exists('curl_init')
+            ? self::downloadByCurl($url, $timeout, $headers)
+            : self::downloadByStream($url, $timeout, $headers);
+    }
+
+    /**
+     * curl 下载
+     *
+     * @param string $url
+     * @param int $timeout
+     * @param array $headers
+     * @return array{body: string|null, status: int}
+     */
+    private static function downloadByCurl(string $url, int $timeout, array $headers): array
     {
         $ch = curl_init($url);
 
         if (false === $ch) {
-            return null;
+            return ['body' => null, 'status' => 0];
         }
 
         curl_setopt_array($ch, [
@@ -1022,8 +1231,8 @@ class Plugin implements PluginInterface
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_ENCODING       => '',
-            CURLOPT_USERAGENT      => 'TypechoAvatarProxyCache/2.0',
-            CURLOPT_HTTPHEADER     => ['Accept: image/*'],
+            CURLOPT_USERAGENT      => 'TypechoAvatarProxyCache/2.4',
+            CURLOPT_HTTPHEADER     => $headers,
         ]);
 
         $body = curl_exec($ch);
@@ -1031,29 +1240,36 @@ class Plugin implements PluginInterface
 
         // PHP 8.0 起 curl_close() 已是空操作，这里不再调用
 
-        if (false === $body || 200 !== $status) {
-            return null;
+        if (false === $body || $status < 200 || $status >= 300) {
+            return ['body' => null, 'status' => $status];
         }
 
-        return $body;
+        return ['body' => $body, 'status' => $status];
     }
 
     /**
-     * 无 curl 扩展时的流封装回源
+     * 无 curl 扩展时的流封装下载
      *
      * @param string $url
      * @param int $timeout
-     * @return string|null
+     * @param array $headers
+     * @return array{body: string|null, status: int}
      */
-    private static function fetchByStream(string $url, int $timeout): ?string
+    private static function downloadByStream(string $url, int $timeout, array $headers): array
     {
+        $header = '';
+
+        foreach ($headers as $line) {
+            $header .= $line . "\r\n";
+        }
+
         $context = stream_context_create([
             'http' => [
                 'method'          => 'GET',
                 'timeout'         => $timeout,
                 'follow_location' => 1,
                 'max_redirects'   => 3,
-                'header'          => "Accept: image/*\r\n",
+                'header'          => $header,
             ],
             'ssl'  => [
                 'verify_peer'      => true,
@@ -1062,8 +1278,321 @@ class Plugin implements PluginInterface
         ]);
 
         $body = @file_get_contents($url, false, $context);
+        $status = 0;
 
-        return false === $body ? null : $body;
+        // 重定向时 $http_response_header 会有多条状态行，取最后一条才是最终结果
+        if (isset($http_response_header) && is_array($http_response_header)) {
+            foreach ($http_response_header as $line) {
+                if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $match)) {
+                    $status = (int) $match[1];
+                }
+            }
+        }
+
+        if (false === $body || $status < 200 || $status >= 300) {
+            return ['body' => null, 'status' => $status];
+        }
+
+        return ['body' => $body, 'status' => $status];
+    }
+
+    /**
+     * 当前生效的 DiceBear 版本线
+     *
+     * 地址里写了版本 → 固定使用该版本；
+     * 地址里没写版本 → 用落盘的官方最新探测结果，没有结果就用插件内置最新。
+     *
+     * 探测结果与地址绑定：换了地址（或从固定改成自动）后旧结果不生效。
+     * 前台只读这份缓存，绝不在这里发网络请求，避免一次头像请求被拖慢。
+     *
+     * @return string
+     */
+    public static function dicebearVersion(): string
+    {
+        $parsed = self::parseDicebearUrl((string) self::settings()['dicebearUrl']);
+
+        if (null !== $parsed['version']) {
+            return $parsed['version'];
+        }
+
+        $state = self::dicebearVersionState();
+
+        if ($state['host'] === $parsed['host'] && '' !== $state['version']) {
+            return $state['version'];
+        }
+
+        return self::DICEBEAR_LATEST_VERSION;
+    }
+
+    /**
+     * 读取 DiceBear 版本探测缓存
+     *
+     * @return array{version: string, checked: int, nextCheck: int, host: string}
+     */
+    public static function dicebearVersionState(): array
+    {
+        if (null !== self::$dicebearState) {
+            return self::$dicebearState;
+        }
+
+        $empty = ['version' => '', 'checked' => 0, 'nextCheck' => 0, 'host' => ''];
+        $raw = @file_get_contents(self::dicebearVersionFile());
+
+        if (false === $raw) {
+            return self::$dicebearState = $empty;
+        }
+
+        $data = json_decode($raw, true);
+
+        if (!is_array($data) || !preg_match('/^\d+\.x$/', (string) ($data['version'] ?? ''))) {
+            return self::$dicebearState = $empty;
+        }
+
+        return self::$dicebearState = [
+            'version'   => (string) $data['version'],
+            'checked'   => (int) ($data['checked'] ?? 0),
+            'nextCheck' => (int) ($data['nextCheck'] ?? 0),
+            'host'      => (string) ($data['host'] ?? ''),
+        ];
+    }
+
+    /**
+     * 后台进入面板时按需探测一次官方版本
+     *
+     * 只在「地址里没写版本」（自动跟随）且超过探测间隔时执行，
+     * 固定版本的地址不探测，避免无意义的后台请求。
+     * 任何异常都吞掉，面板打不开比版本号旧一版严重得多。
+     */
+    public static function maybeCheckDicebearVersion(): void
+    {
+        try {
+            if (null !== self::dicebearPinnedVersion()) {
+                return;
+            }
+
+            self::checkDicebearVersion(false);
+        } catch (\Throwable $e) {
+        }
+    }
+
+    /**
+     * 探测当前兜底地址支持的最新版本线
+     *
+     * 官方没有「最新版本」接口，但 /{版本}.x/ 会返回该版本线的样式清单（JSON），
+     * 所以从内置最新版本往上逐个试，第一个不存在的就是边界。
+     * 这样既能追上官方升版（11.x → 12.x），又完全不依赖第三方服务。
+     *
+     * @param bool $force 忽略探测间隔
+     * @return array{version: string, checked: int, nextCheck: int, host: string}
+     */
+    public static function checkDicebearVersion(bool $force = false): array
+    {
+        $parsed = self::parseDicebearUrl((string) self::settings()['dicebearUrl']);
+        $host = $parsed['host'];
+
+        // 地址里写了版本说明是固定版本，用该版本作为探测起点；没写则从内置最新往上探
+        $prefer = null !== $parsed['version'] ? $parsed['version'] : '';
+
+        $state = self::dicebearVersionState();
+        $now = time();
+
+        // 换了兜底地址就重新探测：旧地址的探测结果对新地址没有意义
+        if ($state['host'] !== $host) {
+            $state = ['version' => '', 'checked' => 0, 'nextCheck' => 0, 'host' => $host];
+        }
+
+        if (!$force && $state['nextCheck'] > $now) {
+            return $state;
+        }
+
+        $detected = self::detectDicebearVersion($host, $prefer);
+
+        $state['checked'] = $now;
+        $state['nextCheck'] = $now + ('' !== $detected
+            ? self::DICEBEAR_VERSION_TTL
+            : self::DICEBEAR_VERSION_RETRY);
+
+        if ('' !== $detected) {
+            $state['version'] = $detected;
+        }
+
+        self::$dicebearState = $state;
+        self::writeDicebearVersionState($state);
+
+        return $state;
+    }
+
+    /**
+     * 探测某个兜底地址上最新的可用版本线
+     *
+     * @param string $host
+     * @param string $prefer 地址里写死的版本（如有），作为探测起点与降级目标
+     * @return string 探测失败返回空串（调用方保留上一次结果）
+     */
+    public static function detectDicebearVersion(string $host, string $prefer = ''): string
+    {
+        $host = rtrim(trim($host), '/');
+
+        if ('' === $host) {
+            return '';
+        }
+
+        $timeout = 3;
+        $networkFailures = 0;
+        $startMajor = max(self::versionMajor($prefer), self::versionMajor(self::DICEBEAR_LATEST_VERSION));
+        $found = '';
+
+        for ($major = $startMajor + 1; $major <= $startMajor + self::DICEBEAR_VERSION_LOOKAHEAD; $major++) {
+            $probe = self::probeDicebearVersion($host, $major, $timeout);
+
+            if (null === $probe) {
+                // 连 HTTP 状态都拿不到，说明整个兜底地址不可达，继续试没有意义
+                if (++$networkFailures >= 2) {
+                    return '';
+                }
+
+                continue;
+            }
+
+            $networkFailures = 0;
+
+            if (!$probe) {
+                break;
+            }
+
+            $found = $major . '.x';
+        }
+
+        if ('' !== $found) {
+            return $found;
+        }
+
+        // 没有更新的版本：确认起点版本本身可用（自部署实例未必支持内置最新版本）。
+        // 起点是「地址里写死的版本」与「内置最新」中的较大者。
+        $probe = self::probeDicebearVersion($host, $startMajor, $timeout);
+
+        if (true === $probe) {
+            return $startMajor . '.x';
+        }
+
+        if (null === $probe) {
+            return '';
+        }
+
+        // 起点版本也不可用（用户填了不存在的版本，或自部署实例只支持旧版本）：
+        // 按内置已知列表从新到旧找一条真能用的，找不到就保留原设置。
+        foreach (self::DICEBEAR_KNOWN_VERSIONS as $candidate) {
+            $major = self::versionMajor($candidate);
+
+            if ($major < 1 || $major === $startMajor) {
+                continue;
+            }
+
+            // 10.x 之前的版本没有版本清单接口，探测失败不代表不能用，
+            // 所以只往下找到 10.x 为止，更低版本交给设置值兜底。
+            if ($major < 10) {
+                break;
+            }
+
+            $probe = self::probeDicebearVersion($host, $major, $timeout);
+
+            if (null === $probe) {
+                if (++$networkFailures >= 2) {
+                    return '';
+                }
+
+                continue;
+            }
+
+            $networkFailures = 0;
+
+            if ($probe) {
+                return $major . '.x';
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * 探测某条版本线是否存在
+     *
+     * 10.x 起，版本根路径会返回 {"styles": [...]}；更早的版本没有这个接口，
+     * 只能靠设置里的版本号，探测不到就按「未知」处理。
+     *
+     * @param string $host
+     * @param int $major
+     * @param int $timeout
+     * @return bool|null true = 存在，false = 不存在，null = 网络不通无法判断
+     */
+    private static function probeDicebearVersion(string $host, int $major, int $timeout): ?bool
+    {
+        if ($major < 1) {
+            return false;
+        }
+
+        $response = self::download(
+            $host . '/' . $major . '.x/',
+            $timeout,
+            ['Accept: application/json']
+        );
+
+        if (0 === $response['status']) {
+            return null;
+        }
+
+        if (200 !== $response['status'] || null === $response['body']) {
+            return false;
+        }
+
+        $data = json_decode($response['body'], true);
+
+        return is_array($data) && !empty($data['styles']) && is_array($data['styles']);
+    }
+
+    /**
+     * 从 11.x 这样的版本线里取主版本号
+     *
+     * @param string $version
+     * @return int
+     */
+    private static function versionMajor(string $version): int
+    {
+        return preg_match('/^(\d+)\.x$/i', trim($version), $match) ? (int) $match[1] : 0;
+    }
+
+    /**
+     * 版本探测缓存的落盘路径
+     *
+     * 放在缓存目录根下（与 .fallback.json 同级），不参与两级分片，
+     * 也不会被清理逻辑扫到。
+     *
+     * @return string
+     */
+    private static function dicebearVersionFile(): string
+    {
+        return self::cacheDir() . '/.dicebear-version.json';
+    }
+
+    /**
+     * 写入版本探测缓存
+     *
+     * 写不进去只是每次都按设置里的版本走，不影响头像输出。
+     *
+     * @param array $state
+     */
+    private static function writeDicebearVersionState(array $state): void
+    {
+        $dir = self::cacheDir();
+
+        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+            return;
+        }
+
+        @file_put_contents(
+            self::dicebearVersionFile(),
+            json_encode($state, JSON_UNESCAPED_SLASHES)
+        );
     }
 
     /**
