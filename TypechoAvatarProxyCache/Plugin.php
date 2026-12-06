@@ -88,8 +88,11 @@ class Plugin implements PluginInterface
 
     /**
      * 默认头像源列表，逗号分隔，按填写顺序依次尝试
+     *
+     * 默认用 WeAvatar（https://weavatar.com），接口与 Gravatar 兼容：
+     * https://weavatar.com/avatar/<hash>?d=404
      */
-    public const DEFAULT_SERVERS = 'https://cn.cravatar.com,https://secure.gravatar.com';
+    public const DEFAULT_SERVERS = 'https://weavatar.com';
 
     /**
      * DiceBear 兜底头像的默认样式
@@ -530,10 +533,11 @@ class Plugin implements PluginInterface
     public static function defaultSettings(): array
     {
         return [
-            'servers'       => self::DEFAULT_SERVERS,
-            'dicebearStyle' => self::DEFAULT_DICEBEAR_STYLE,
-            'dicebearUrl'   => self::DEFAULT_DICEBEAR_URL,
-            'ttl'           => '604800',
+            'servers'          => self::DEFAULT_SERVERS,
+            'dicebearStyle'    => self::DEFAULT_DICEBEAR_STYLE,
+            'dicebearUrl'      => self::DEFAULT_DICEBEAR_URL,
+            'dicebearAnimation' => '0',
+            'ttl'              => '604800',
             'timeout'       => '3',
             'cacheEnabled'  => '1',
             'autoCleanup'   => '1',
